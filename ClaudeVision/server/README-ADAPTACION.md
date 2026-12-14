@@ -51,3 +51,28 @@ igual que antes (misma API `/chat`, `/health`, `/config`, `/tools`, `/skills`).
 2. Configurar la app con la IP del Mac, puerto 18790 y el token del canal (modo Channel) o apuntar
    al Gateway (modo Gateway, este servidor).
 3. Para Meta Ray-Ban: modo desarrollador de las gafas y cuenta de desarrollador de Meta.
+
+## Puente para la app iPhone / gafas Meta (modo canal)
+
+La app iOS siempre intenta el **modo canal** por WebSocket (`/ws?token=...`). Para que
+funcione contra Coodinador sin Claude Code, se añadió `src/channel-bridge.ts` al gateway:
+
+- `GET /ws` — WebSocket con el mismo protocolo del canal (`status`, `thinking`, `reply`).
+- `POST /upload` — multipart con `id`, `text`, `source`, `image` (frames grandes).
+- `POST /message` — texto simple por JSON.
+- `GET /token` — solo desde localhost, muestra el token del canal.
+- `GET /local-ip` — IPs LAN del Mac para ponerlas como Host en la app.
+
+El token se lee de `VISIONCLAUDE_TOKEN` o se genera y guarda en
+`~/.claude/channels/visionclaude/.channel-token`. En la app iOS:
+Ajustes → Host (IP del Mac), Puerto `18790`, Channel Token (el de `/token`), Connect.
+
+### Gafas Meta Ray-Ban
+1. App Meta AI en el iPhone → emparejar gafas → Ajustes → tus gafas → Modo desarrollador ON → reiniciar gafas.
+2. developers.meta.com → crear app → Wearables → iOS (Team ID + Bundle ID `com.claudevision.app`) → versión → release channel.
+3. Mac con Xcode 15+: construir `ClaudeVision/ios` en un iPhone físico (incluye el SDK `meta-wearables-dat-ios` por SPM).
+4. En la app: Connect Glasses via Meta AI → aprobar en Meta AI → Camera Source → Meta Ray-Ban.
+
+### Prueba realizada
+- WebSocket `/ws` con token + imagen base64 → `reply` en español describiendo la foto.
+- `POST /upload` multipart (como la app) → 204 y `reply` en español.

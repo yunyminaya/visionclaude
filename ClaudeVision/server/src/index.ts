@@ -1,5 +1,7 @@
 import "dotenv/config";
 import express from "express";
+import { createServer } from "http";
+import { attachChannelBridge } from "./channel-bridge.js";
 import cors from "cors";
 import { MCPManager } from "./mcp-manager.js";
 import { ClaudeClient } from "./claude-client.js";
@@ -104,8 +106,10 @@ async function main() {
     });
   });
 
-  // ── Start server ──
-  const server = app.listen(PORT, "0.0.0.0", () => {
+  // ── Start server (Express + WebSocket del canal para la app iOS) ──
+  const httpServer = createServer(app);
+  const channelBridge = attachChannelBridge(app, httpServer, claudeClient, conversations);
+  const server = httpServer.listen(PORT, "0.0.0.0", () => {
     const mcpServers = mcpManager.getServerNames();
     const toolCount = mcpManager.getToolsForClaude().length;
     showServerInfo(PORT, mcpServers.length, toolCount, skillLoader.count);
@@ -115,6 +119,7 @@ async function main() {
   const shutdown = async () => {
     console.log(c.orange("\n   ▸ Shutting down VisionClaude Gateway..."));
     conversations.destroy();
+    channelBridge.close();
     await mcpManager.shutdown();
     server.close(() => {
       console.log(c.dim("   Gateway stopped.\n"));
