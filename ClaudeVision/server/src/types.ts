@@ -1,4 +1,4 @@
-import type Anthropic from "@anthropic-ai/sdk";
+// Tipos locales (adaptado por Coodinador: sin dependencia de Anthropic)
 
 // ── Chat API ──
 
@@ -61,10 +61,17 @@ export interface DiscoveredTool {
   inputSchema: Record<string, unknown>;
 }
 
-// ── Conversation ──
+// ── Conversation (formato de bloques tipo Anthropic que usa el historial) ──
 
-export type MessageParam = Anthropic.MessageParam;
-export type ContentBlock = Anthropic.ContentBlock;
-export type ToolUseBlock = Anthropic.ToolUseBlock;
-export type ToolResultBlockParam = Anthropic.ToolResultBlockParam;
-export type Tool = Anthropic.Tool;
+export interface MessageParam {
+  role: "user" | "assistant";
+  content: any;
+}
+export type ContentBlock = any;
+export type ToolUseBlock = any;
+export type ToolResultBlockParam = any;
+export interface Tool {
+  name: string;
+  description?: string;
+  input_schema: Record<string, unknown>;
+}

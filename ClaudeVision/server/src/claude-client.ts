@@ -1,22 +1,68 @@
-import Anthropic from "@anthropic-ai/sdk";
+// Adaptado por Coodinador (Unelora): usa una API compatible con OpenAI
+// (por defecto DeepSeek, el mismo modelo de Coodinador) en lugar de Anthropic.
+
 import type { MCPManager } from "./mcp-manager.js";
 import type {
   MessageParam,
-  ToolUseBlock,
-  ToolResultBlockParam,
   ServerConfig,
   ToolCallResult,
 } from "./types.js";
 
 const MAX_TOOL_ITERATIONS = 10;
 
+type OpenAIContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
+
+interface OpenAIMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string | OpenAIContentPart[] | null;
+  tool_calls?: Array<{
+    id: string;
+    type: "function";
+    function: { name: string; arguments: string };
+  }>;
+  tool_call_id?: string;
+}
+
+function toOpenAIContent(content: unknown): string | OpenAIContentPart[] {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return JSON.stringify(content);
+
+  const parts: OpenAIContentPart[] = [];
+  for (const block of content as Array<Record<string, any>>) {
+    if (!block || typeof block !== "object") continue;
+    if (block.type === "text" && typeof block.text === "string") {
+      parts.push({ type: "text", text: block.text });
+    } else if (
+      block.type === "image" &&
+      block.source?.type === "base64" &&
+      block.source?.data
+    ) {
+      const mediaType = block.source.media_type || "image/jpeg";
+      parts.push({
+        type: "image_url",
+        image_url: { url: `data:${mediaType};base64,${block.source.data}` },
+      });
+    } else if (block.type === "tool_result") {
+      const text =
+        typeof block.content === "string"
+          ? block.content
+          : JSON.stringify(block.content ?? "");
+      parts.push({ type: "text", text });
+    }
+  }
+
+  if (parts.length === 0) return "";
+  if (parts.length === 1 && parts[0].type === "text") return parts[0].text;
+  return parts;
+}
+
 export class ClaudeClient {
-  private anthropic: Anthropic;
   private mcpManager: MCPManager;
   private config: ServerConfig;
 
   constructor(mcpManager: MCPManager, config: ServerConfig) {
-    this.anthropic = new Anthropic();
     this.mcpManager = mcpManager;
     this.config = config;
   }
@@ -29,122 +75,167 @@ export class ClaudeClient {
     return { ...this.config };
   }
 
+  private get baseUrl(): string {
+    return (process.env.LLM_BASE_URL || "https://api.deepseek.com").replace(
+      /\/+$/,
+      ""
+    );
+  }
+
+  private get apiKey(): string {
+    const key = process.env.LLM_API_KEY || process.env.DEEPSEEK_API_KEY;
+    if (!key) {
+      throw new Error(
+        "Falta LLM_API_KEY (o DEEPSEEK_API_KEY) en el entorno del servidor."
+      );
+    }
+    return key;
+  }
+
+  private get model(): string {
+    return (
+      this.config.model ||
+      process.env.LLM_MODEL ||
+      process.env.CLAUDE_MODEL ||
+      "deepseek-flash"
+    );
+  }
+
   async chat(
     history: MessageParam[],
     text: string,
     images?: string[]
   ): Promise<{ responseText: string; toolCalls: ToolCallResult[] }> {
-    // Build the user message content
-    const content: Anthropic.ContentBlockParam[] = [];
+    const messages: OpenAIMessage[] = [
+      { role: "system", content: this.config.systemPrompt },
+    ];
 
-    // Add images as vision content blocks
+    for (const m of history as Array<Record<string, any>>) {
+      if (!m || (m.role !== "user" && m.role !== "assistant")) continue;
+      const content = toOpenAIContent(m.content);
+      if (
+        (typeof content === "string" && content.length === 0) ||
+        (Array.isArray(content) && content.length === 0)
+      ) {
+        continue;
+      }
+      messages.push({ role: m.role, content });
+    }
+
+    const userContent: OpenAIContentPart[] = [];
     if (images && images.length > 0) {
       for (const base64 of images) {
-        content.push({
-          type: "image",
-          source: {
-            type: "base64",
-            media_type: "image/jpeg",
-            data: base64,
-          },
+        userContent.push({
+          type: "image_url",
+          image_url: { url: `data:image/jpeg;base64,${base64}` },
         });
       }
     }
+    if (text) userContent.push({ type: "text", text });
+    messages.push({
+      role: "user",
+      content:
+        userContent.length === 1 && userContent[0].type === "text"
+          ? userContent[0].text
+          : userContent,
+    });
 
-    // Add text
-    if (text) {
-      content.push({ type: "text", text });
-    }
+    const tools = this.mcpManager.getToolsForClaude().map((t) => ({
+      type: "function" as const,
+      function: {
+        name: t.name,
+        description: t.description || "",
+        parameters: (t.input_schema as Record<string, unknown>) || {
+          type: "object",
+          properties: {},
+        },
+      },
+    }));
 
-    // Append user message to history
-    const userMessage: MessageParam = { role: "user", content };
-    const messages = [...history, userMessage];
-
-    // Get tools from MCP
-    const tools = this.mcpManager.getToolsForClaude();
-
-    // Tool use loop
     const allToolCalls: ToolCallResult[] = [];
     let currentMessages = messages;
 
     for (let iteration = 0; iteration < MAX_TOOL_ITERATIONS; iteration++) {
-      const response = await this.anthropic.messages.create({
-        model: this.config.model,
-        max_tokens: this.config.maxTokens,
-        system: this.config.systemPrompt,
-        messages: currentMessages,
-        ...(tools.length > 0 ? { tools } : {}),
+      const res = await fetch(`${this.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${this.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: this.model,
+          max_tokens: this.config.maxTokens || 2048,
+          messages: currentMessages,
+          ...(tools.length > 0 ? { tools } : {}),
+        }),
       });
 
-      // Check if response contains tool use
-      const toolUseBlocks = response.content.filter(
-        (block): block is ToolUseBlock => block.type === "tool_use"
-      );
-
-      if (toolUseBlocks.length === 0 || response.stop_reason === "end_turn") {
-        // Final response — extract text
-        const textBlocks = response.content
-          .filter((block) => block.type === "text")
-          .map((block) => (block as Anthropic.TextBlock).text);
-
-        const responseText = textBlocks.join("\n");
-
-        // Return the messages to append to history (user + assistant)
-        return { responseText, toolCalls: allToolCalls };
+      const raw = await res.text();
+      let data: any;
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        throw new Error(`Respuesta no válida del modelo (${res.status}): ${raw.slice(0, 300)}`);
+      }
+      if (!res.ok) {
+        throw new Error(
+          `Error del modelo (${res.status}): ${data?.error?.message || raw.slice(0, 300)}`
+        );
       }
 
-      // Process tool calls
-      const assistantMessage: MessageParam = {
-        role: "assistant",
-        content: response.content,
-      };
+      const message: any = data.choices?.[0]?.message;
+      if (!message) throw new Error("El modelo no devolvió ningún mensaje.");
 
-      const toolResults: ToolResultBlockParam[] = [];
+      const toolCalls = message.tool_calls as
+        | Array<{ id: string; function: { name: string; arguments: string } }>
+        | undefined;
 
-      for (const toolUse of toolUseBlocks) {
-        console.log(`[Claude] Tool call: ${toolUse.name}`);
-        try {
-          const result = await this.mcpManager.invokeTool(
-            toolUse.name,
-            toolUse.input as Record<string, unknown>
-          );
-          allToolCalls.push({ name: toolUse.name, result });
-          toolResults.push({
-            type: "tool_result",
-            tool_use_id: toolUse.id,
-            content: JSON.stringify(result),
-          });
-        } catch (err) {
-          const errorMsg =
-            err instanceof Error ? err.message : "Unknown error";
-          console.error(`[Claude] Tool error (${toolUse.name}):`, errorMsg);
-          allToolCalls.push({ name: toolUse.name, result: { error: errorMsg } });
-          toolResults.push({
-            type: "tool_result",
-            tool_use_id: toolUse.id,
-            content: JSON.stringify({ error: errorMsg }),
-            is_error: true,
-          });
-        }
+      if (!toolCalls || toolCalls.length === 0) {
+        return {
+          responseText: typeof message.content === "string" ? message.content : "",
+          toolCalls: allToolCalls,
+        };
       }
 
-      const toolResultMessage: MessageParam = {
-        role: "user",
-        content: toolResults,
-      };
-
-      // Continue the loop with tool results
       currentMessages = [
         ...currentMessages,
-        assistantMessage,
-        toolResultMessage,
+        {
+          role: "assistant",
+          content: message.content ?? null,
+          tool_calls: toolCalls.map((tc) => ({
+            id: tc.id,
+            type: "function" as const,
+            function: { name: tc.function.name, arguments: tc.function.arguments },
+          })),
+        },
       ];
+
+      for (const tc of toolCalls) {
+        console.log(`[Coodinador] Tool call: ${tc.function.name}`);
+        let result: unknown;
+        try {
+          const args = tc.function.arguments
+            ? JSON.parse(tc.function.arguments)
+            : {};
+          result = await this.mcpManager.invokeTool(tc.function.name, args);
+        } catch (err) {
+          result = {
+            error: err instanceof Error ? err.message : "Unknown error",
+          };
+          console.error(`[Coodinador] Tool error (${tc.function.name}):`, result);
+        }
+        allToolCalls.push({ name: tc.function.name, result });
+        currentMessages.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          content: JSON.stringify(result),
+        });
+      }
     }
 
-    // Exceeded max iterations
     return {
       responseText:
-        "I attempted to use several tools but reached the maximum number of iterations. Please try again with a simpler request.",
+        "Intenté usar varias herramientas y llegué al máximo de pasos. Inténtalo de nuevo con una petición más simple.",
       toolCalls: allToolCalls,
     };
   }
